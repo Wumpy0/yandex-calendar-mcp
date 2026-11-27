@@ -18,7 +18,7 @@ const dayInMs = 86_400_000;
 const tomskDate = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Asia/Tomsk", year: "numeric", month: "2-digit", day: "2-digit",
 });
-const server = new McpServer({ name: "yandex-calendar", version: "0.8.0" });
+const server = new McpServer({ name: "yandex-calendar", version: "0.9.0" });
 const accessError = "Яндекс отклонил доступ. Проверьте пароль приложения и права на календарь.";
 const eventDateInput = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
 
@@ -164,6 +164,8 @@ server.registerTool(
               timestamp: eventStart,
               event: {
                 title: item.summary || "(без названия)",
+                description: item.description || null,
+                location: item.location || null,
                 calendar: name,
                 calendarId: id,
                 uid: item.uid,
@@ -385,7 +387,7 @@ function overrideOccurrence(document, occurrence) {
   return new ICAL.Event(item);
 }
 
-function applyEventChanges(event, { title, start, end }) {
+function applyEventChanges(event, { title, description, location, start, end }) {
   const item = event.component;
   if (start !== undefined || end !== undefined) {
     const oldStart = eventTimestamp(event.startDate);
@@ -398,6 +400,10 @@ function applyEventChanges(event, { title, start, end }) {
     setEventTime(item, "dtend", timeInZone(newEnd, zone));
   }
   if (title !== undefined) event.summary = title;
+  for (const [name, value] of Object.entries({ description, location })) {
+    if (value === undefined) continue;
+    item.updatePropertyWithValue(name, value ?? "");
+  }
   item.updatePropertyWithValue("dtstamp", ICAL.Time.fromJSDate(new Date(), true));
   return true;
 }
@@ -474,7 +480,7 @@ function hasDatesBeforeStart(master) {
     property.getValues().some((value) => eventTimestamp(value.start ?? value) < start));
 }
 
-function shiftSeries(document, master, { title, delta, duration }) {
+function shiftSeries(document, master, { delta, duration, ...details }) {
   const rules = master.component.getAllProperties("rrule");
   const originalStart = master.startDate;
   const shiftedStart = delta ? timeInZone(eventTimestamp(originalStart) + delta, originalStart) : originalStart;
@@ -493,7 +499,7 @@ function shiftSeries(document, master, { title, delta, duration }) {
       if (recurrence) setEventTime(item, "recurrence-id", timeInZone(eventTimestamp(recurrence) + delta, recurrence));
     }
     if (!applyEventChanges(event, {
-      title,
+      ...details,
       start: delta ? start : undefined,
       end: duration === undefined ? undefined : start + duration,
     })) return false;
@@ -526,7 +532,8 @@ async function updateSeries({ client, calendar, uid, object, document, master, o
   if (duration !== undefined && duration <= 0) return errorResult("Окончание встречи должно быть позже начала.");
   const boundary = occurrence.recurrenceId;
   const boundaryTime = eventTimestamp(boundary);
-  const seriesChanges = { title: changes.title, delta, duration };
+  const { title, description, location } = changes;
+  const seriesChanges = { title, description, location, delta, duration };
   const unsupported = "Это изменение нельзя применить к текущему правилу повторения. Измените отдельные встречи.";
   if (scope === "future" && boundaryTime <= eventTimestamp(master.startDate) && hasDatesBeforeStart(master)) {
     return errorResult(unsupported);
@@ -597,18 +604,20 @@ async function writeEvent(client, object, document, value) {
 server.registerTool(
   "update_event",
   {
-    description: "Перенести или переименовать встречу. Передай calendarId, uid и start как originalStart из list_events. Для повторяющейся встречи также передай recurrenceId. Используй scope=series для всей серии и scope=future для выбранного и всех будущих повторений только по явному запросу. Если подходит несколько встреч, попроси пользователя выбрать. При переносе без нового окончания длительность сохраняется. Для события на весь день передай даты YYYY-MM-DD; дата окончания исключается. Для Томска используй +07:00.",
+    description: "Изменить время, название, описание или место встречи. Передай calendarId, uid и start как originalStart из list_events. Для повторяющейся встречи также передай recurrenceId. Используй scope=series для всей серии и scope=future для выбранного и всех будущих повторений только по явному запросу. Если подходит несколько встреч, попроси пользователя выбрать. При переносе без нового окончания длительность сохраняется. Для события на весь день передай даты YYYY-MM-DD. Дата окончания исключается. Для Томска используй +07:00.",
     inputSchema: {
       ...eventSelection,
       title: z.string().trim().min(1).max(500).optional(),
+      description: z.string().nullable().optional().describe("Описание встречи. null или пустая строка очищает поле."),
+      location: z.string().nullable().optional().describe("Место встречи. null или пустая строка очищает поле."),
       start: eventDateInput.optional(),
       end: eventDateInput.optional(),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
-  async ({ title, start, end, ...selection }) => {
-    if (title === undefined && start === undefined && end === undefined) {
-      return errorResult("Укажите новое название, начало или окончание встречи.");
+  async ({ title, description, location, start, end, ...selection }) => {
+    if ([title, description, location, start, end].every((value) => value === undefined)) {
+      return errorResult("Укажите название, описание, место, начало или окончание встречи.");
     }
     const allDay = selection.originalStart.length === 10;
     if ([start, end].some((value) => value !== undefined && (value.length === 10) !== allDay)) {
@@ -617,6 +626,8 @@ server.registerTool(
     return withSelectedEvent(selection, async ({ client, calendar, uid, object, document, event: master, occurrence }) => {
       const changes = {
         title,
+        description,
+        location,
         start: inputTimestamp(start),
         end: inputTimestamp(end),
       };
@@ -633,6 +644,8 @@ server.registerTool(
         ...(occurrence && { recurrenceId: selection.recurrenceId }),
         calendar: calendarInfo(calendar),
         title: event.summary,
+        description: event.description || null,
+        location: event.location || null,
         start: eventDate(event.startDate),
         end: eventDate(event.endDate),
       });
