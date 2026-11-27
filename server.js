@@ -18,14 +18,20 @@ const dayInMs = 86_400_000;
 const tomskDate = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Asia/Tomsk", year: "numeric", month: "2-digit", day: "2-digit",
 });
-const server = new McpServer({ name: "yandex-calendar", version: "0.7.0" });
+const server = new McpServer({ name: "yandex-calendar", version: "0.8.0" });
 const accessError = "Яндекс отклонил доступ. Проверьте пароль приложения и права на календарь.";
+const eventDateInput = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
 
 const result = (value) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
 const errorResult = (text) => ({ isError: true, content: [{ type: "text", text }] });
 
 function tomskMidnight(date) {
   return Date.parse(`${date}T00:00:00${tomskOffset}`);
+}
+
+function inputTimestamp(value) {
+  if (value === undefined) return undefined;
+  return value.length === 10 ? tomskMidnight(value) : Math.floor(Date.parse(value) / 1000) * 1000;
 }
 
 function eventTimestamp(time) {
@@ -204,21 +210,27 @@ server.registerTool(
 server.registerTool(
   "create_event",
   {
-    description: "Создать одну встречу без участников. Если пользователь указал календарь, передай его идентификатор из list_calendars. Если календарь не указан, сервер выберет его только при наличии одного календаря событий. Если указано только начало, встреча продлится 1 час. Для местного времени в Томске укажи смещение +07:00.",
+    description: "Создать одну встречу без участников. Для события на весь день передай даты YYYY-MM-DD и исключающую дату окончания (день после последнего дня события). По умолчанию событие на весь день длится один день, встреча со временем — один час. Для Томска используй +07:00. Если пользователь указал календарь, передай его идентификатор из list_calendars. Иначе сервер выберет календарь только если он один.",
     inputSchema: {
       calendarId: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Идентификатор из list_calendars"),
       title: z.string().trim().min(1).max(500).describe("Название встречи"),
-      start: z.iso.datetime({ offset: true }).describe("Начало в ISO 8601 со смещением или Z"),
-      end: z.iso.datetime({ offset: true }).optional().describe("Окончание в ISO 8601 со смещением или Z. По умолчанию через 1 час после начала."),
+      start: eventDateInput.describe("Дата начала или дата и время со смещением или Z"),
+      end: eventDateInput.optional().describe("Дата окончания не включается в событие на весь день"),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
   async ({ calendarId, title, start, end }) => {
-    const startDate = new Date(Math.floor(Date.parse(start) / 1000) * 1000);
-    const endDate = end === undefined
-      ? new Date(startDate.getTime() + 60 * 60 * 1000)
-      : new Date(Math.floor(Date.parse(end) / 1000) * 1000);
-    if (endDate <= startDate) return errorResult("Окончание встречи должно быть позже начала.");
+    const allDay = start.length === 10;
+    if (end !== undefined && (end.length === 10) !== allDay) {
+      return errorResult("Для начала и окончания используйте либо даты, либо дату и время.");
+    }
+    const startTime = inputTimestamp(start);
+    const endTime = inputTimestamp(end) ?? startTime + (allDay ? dayInMs : 60 * 60 * 1000);
+    if (endTime <= startTime) return errorResult("Окончание встречи должно быть позже начала.");
+    const startDate = allDay ? ICAL.Time.fromDateString(start) : ICAL.Time.fromJSDate(new Date(startTime), true);
+    const endDate = allDay
+      ? ICAL.Time.fromDateString(tomskDate.format(endTime))
+      : ICAL.Time.fromJSDate(new Date(endTime), true);
 
     return withCalendars(async (client, calendars) => {
       const eventCalendars = calendars.filter(supportsEvents);
@@ -242,8 +254,8 @@ server.registerTool(
       const item = new ICAL.Component("vevent");
       item.addPropertyWithValue("uid", uid);
       item.addPropertyWithValue("dtstamp", ICAL.Time.fromJSDate(new Date(), true));
-      item.addPropertyWithValue("dtstart", ICAL.Time.fromJSDate(startDate, true));
-      item.addPropertyWithValue("dtend", ICAL.Time.fromJSDate(endDate, true));
+      item.addPropertyWithValue("dtstart", startDate);
+      item.addPropertyWithValue("dtend", endDate);
       item.addPropertyWithValue("summary", title);
       document.addSubcomponent(item);
 
@@ -257,14 +269,14 @@ server.registerTool(
         uid,
         calendar: calendarInfo(calendar),
         title,
-        start: startDate.toISOString(),
-        end: endDate.toISOString(),
+        start: eventDate(startDate),
+        end: eventDate(endDate),
+        allDay,
       });
     }, "Не удалось подтвердить создание встречи. Проверьте календарь перед повтором.");
   },
 );
 
-const eventDateInput = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
 const eventSelection = {
   calendarId: z.string().regex(/^[a-f0-9]{64}$/),
   uid: z.string().min(1),
@@ -346,6 +358,7 @@ function setEventTime(item, name, time) {
 }
 
 function timeInZone(timestamp, example) {
+  if (example.isDate) return ICAL.Time.fromDateString(tomskDate.format(timestamp));
   if (example.zone === ICAL.Timezone.localTimezone) {
     return ICAL.Time.fromJSDate(new Date(timestamp + 7 * 60 * 60 * 1000), true)
       .convertToZone(ICAL.Timezone.localTimezone);
@@ -488,7 +501,7 @@ function shiftSeries(document, master, { title, delta, duration }) {
   if (!delta) return true;
   for (const property of rules) {
     const rule = property.getFirstValue();
-    if (!rule.until || rule.until.isDate) continue;
+    if (!rule.until) continue;
     rule.until = timeInZone(eventTimestamp(rule.until) + delta, rule.until);
     property.setValue(rule);
   }
@@ -584,12 +597,12 @@ async function writeEvent(client, object, document, value) {
 server.registerTool(
   "update_event",
   {
-    description: "Перенести или переименовать встречу. Передай calendarId, uid и start как originalStart из list_events. Для повторяющейся встречи также передай recurrenceId. Используй scope=series для всей серии и scope=future для выбранного и всех будущих повторений только по явному запросу. Если подходит несколько встреч, попроси пользователя выбрать. При переносе без нового окончания длительность сохраняется. Для Томска используй +07:00.",
+    description: "Перенести или переименовать встречу. Передай calendarId, uid и start как originalStart из list_events. Для повторяющейся встречи также передай recurrenceId. Используй scope=series для всей серии и scope=future для выбранного и всех будущих повторений только по явному запросу. Если подходит несколько встреч, попроси пользователя выбрать. При переносе без нового окончания длительность сохраняется. Для события на весь день передай даты YYYY-MM-DD; дата окончания исключается. Для Томска используй +07:00.",
     inputSchema: {
       ...eventSelection,
       title: z.string().trim().min(1).max(500).optional(),
-      start: z.iso.datetime({ offset: true }).optional(),
-      end: z.iso.datetime({ offset: true }).optional(),
+      start: eventDateInput.optional(),
+      end: eventDateInput.optional(),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
@@ -597,14 +610,15 @@ server.registerTool(
     if (title === undefined && start === undefined && end === undefined) {
       return errorResult("Укажите новое название, начало или окончание встречи.");
     }
-    if (selection.originalStart.length === 10 && (start !== undefined || end !== undefined)) {
-      return errorResult("Для встреч на весь день доступно переименование.");
+    const allDay = selection.originalStart.length === 10;
+    if ([start, end].some((value) => value !== undefined && (value.length === 10) !== allDay)) {
+      return errorResult("Для событий на весь день используйте даты, для встреч со временем — дату и время.");
     }
     return withSelectedEvent(selection, async ({ client, calendar, uid, object, document, event: master, occurrence }) => {
       const changes = {
         title,
-        start: start === undefined ? undefined : Math.floor(Date.parse(start) / 1000) * 1000,
-        end: end === undefined ? undefined : Math.floor(Date.parse(end) / 1000) * 1000,
+        start: inputTimestamp(start),
+        end: inputTimestamp(end),
       };
       const { scope } = selection;
       if (scope === "future" || scope === "series") {
