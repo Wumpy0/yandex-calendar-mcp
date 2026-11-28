@@ -18,9 +18,17 @@ const dayInMs = 86_400_000;
 const tomskDate = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Asia/Tomsk", year: "numeric", month: "2-digit", day: "2-digit",
 });
-const server = new McpServer({ name: "yandex-calendar", version: "0.9.0" });
+const server = new McpServer({ name: "yandex-calendar", version: "0.10.0" });
 const accessError = "Яндекс отклонил доступ. Проверьте пароль приложения и права на календарь.";
 const eventDateInput = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
+const weekdays = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+const recurrenceInput = z.object({
+  frequency: z.enum(["DAILY", "WEEKLY", "MONTHLY", "YEARLY"]),
+  interval: z.number().int().positive().optional(),
+  weekdays: z.array(z.enum(weekdays)).min(1).max(7).optional(),
+  count: z.number().int().positive().optional(),
+  until: z.iso.date().optional().describe("Последний день повторений включительно, по Томску"),
+});
 
 const result = (value) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
 const errorResult = (text) => ({ isError: true, content: [{ type: "text", text }] });
@@ -212,16 +220,17 @@ server.registerTool(
 server.registerTool(
   "create_event",
   {
-    description: "Создать одну встречу без участников. Для события на весь день передай даты YYYY-MM-DD и исключающую дату окончания (день после последнего дня события). По умолчанию событие на весь день длится один день, встреча со временем — один час. Для Томска используй +07:00. Если пользователь указал календарь, передай его идентификатор из list_calendars. Иначе сервер выберет календарь только если он один.",
+    description: "Создать встречу без участников. Передай recurrence для серии: частоту, при необходимости интервал, дни недели для WEEKLY и либо количество повторений (включая первое), либо последнюю дату включительно. Начало должно совпадать с первым повторением. Без recurrence создаётся разовое событие. Для события на весь день передай даты YYYY-MM-DD и исключающую дату окончания. По умолчанию длительность один день или один час соответственно. Для Томска используй +07:00. Если пользователь указал календарь, передай его идентификатор из list_calendars. Иначе сервер выберет календарь только если он один.",
     inputSchema: {
       calendarId: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Идентификатор из list_calendars"),
       title: z.string().trim().min(1).max(500).describe("Название встречи"),
       start: eventDateInput.describe("Дата начала или дата и время со смещением или Z"),
       end: eventDateInput.optional().describe("Дата окончания не включается в событие на весь день"),
+      recurrence: recurrenceInput.optional(),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   },
-  async ({ calendarId, title, start, end }) => {
+  async ({ calendarId, title, start, end, recurrence }) => {
     const allDay = start.length === 10;
     if (end !== undefined && (end.length === 10) !== allDay) {
       return errorResult("Для начала и окончания используйте либо даты, либо дату и время.");
@@ -229,10 +238,42 @@ server.registerTool(
     const startTime = inputTimestamp(start);
     const endTime = inputTimestamp(end) ?? startTime + (allDay ? dayInMs : 60 * 60 * 1000);
     if (endTime <= startTime) return errorResult("Окончание встречи должно быть позже начала.");
-    const startDate = allDay ? ICAL.Time.fromDateString(start) : ICAL.Time.fromJSDate(new Date(startTime), true);
-    const endDate = allDay
+    let startDate = allDay ? ICAL.Time.fromDateString(start) : ICAL.Time.fromJSDate(new Date(startTime), true);
+    let endDate = allDay
       ? ICAL.Time.fromDateString(tomskDate.format(endTime))
       : ICAL.Time.fromJSDate(new Date(endTime), true);
+    let rule;
+    let timezone;
+    if (recurrence) {
+      const { frequency, interval, weekdays: days, count, until } = recurrence;
+      if (count !== undefined && until !== undefined) {
+        return errorResult("Укажите количество повторений или последнюю дату.");
+      }
+      if (until && until < tomskDate.format(startTime)) {
+        return errorResult("Последняя дата повторений должна быть не раньше первого события.");
+      }
+      if (days) {
+        const weekday = weekdays[new Date(`${tomskDate.format(startTime)}T00:00:00Z`).getUTCDay()];
+        if (frequency !== "WEEKLY" || !days.includes(weekday)) {
+          return errorResult("Дни недели задаются для еженедельной серии и должны включать день первой встречи.");
+        }
+      }
+      rule = new ICAL.Recur({ freq: frequency, interval: interval ?? 1, count: count ?? null });
+      if (days) rule.setComponent("BYDAY", [...new Set(days)]);
+      if (until) {
+        rule.until = allDay ? ICAL.Time.fromDateString(until)
+          : ICAL.Time.fromJSDate(new Date(tomskMidnight(until) + dayInMs - 1000), true);
+      }
+      if (!allDay) {
+        timezone = new ICAL.Component(ICAL.parse([
+          "BEGIN:VTIMEZONE", "TZID:Asia/Tomsk", "BEGIN:STANDARD", "DTSTART:20160529T030000",
+          "TZOFFSETFROM:+0700", "TZOFFSETTO:+0700", "END:STANDARD", "END:VTIMEZONE",
+        ].join("\r\n")));
+        const zone = new ICAL.Timezone({ component: timezone });
+        startDate = startDate.convertToZone(zone);
+        endDate = endDate.convertToZone(zone);
+      }
+    }
 
     return withCalendars(async (client, calendars) => {
       const eventCalendars = calendars.filter(supportsEvents);
@@ -253,12 +294,14 @@ server.registerTool(
       const document = new ICAL.Component("vcalendar");
       document.addPropertyWithValue("version", "2.0");
       document.addPropertyWithValue("prodid", "-//Yandex Calendar MCP//EN");
+      if (timezone) document.addSubcomponent(timezone);
       const item = new ICAL.Component("vevent");
       item.addPropertyWithValue("uid", uid);
       item.addPropertyWithValue("dtstamp", ICAL.Time.fromJSDate(new Date(), true));
-      item.addPropertyWithValue("dtstart", startDate);
-      item.addPropertyWithValue("dtend", endDate);
+      addEventTime(item, "dtstart", startDate);
+      addEventTime(item, "dtend", endDate);
       item.addPropertyWithValue("summary", title);
+      if (rule) item.addPropertyWithValue("rrule", rule);
       document.addSubcomponent(item);
 
       const response = await client.createCalendarObject({
@@ -274,6 +317,7 @@ server.registerTool(
         start: eventDate(startDate),
         end: eventDate(endDate),
         allDay,
+        ...(rule && { recurrence }),
       });
     }, "Не удалось подтвердить создание встречи. Проверьте календарь перед повтором.");
   },
